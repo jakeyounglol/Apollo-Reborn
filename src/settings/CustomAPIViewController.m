@@ -668,60 +668,6 @@ typedef NS_ENUM(NSInteger, Tag) {
     [self apollo_textFieldInCell:cell].secureTextEntry = secure;
 }
 
-- (NSArray<NSString *> *)registeredURLSchemes {
-    NSArray *urlTypes = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
-    NSMutableArray *schemes = [NSMutableArray array];
-    for (NSDictionary *urlType in urlTypes) {
-        NSArray *urlSchemes = urlType[@"CFBundleURLSchemes"];
-        if (urlSchemes) {
-            for (NSString *scheme in urlSchemes) {
-                if (![scheme hasPrefix:@"twitterkit-"]) {
-                    [schemes addObject:scheme];
-                }
-            }
-        }
-    }
-    return schemes;
-}
-
-- (BOOL)isRedirectURISchemeValid:(NSString *)uriString {
-    if (uriString.length == 0) {
-        return YES; // Empty uses default, which is valid
-    }
-    NSURL *url = [NSURL URLWithString:uriString];
-    NSString *scheme = [url scheme];
-    if (!scheme) {
-        return NO;
-    }
-    NSArray *registeredSchemes = [self registeredURLSchemes];
-    for (NSString *registered in registeredSchemes) {
-        if ([scheme caseInsensitiveCompare:registered] == NSOrderedSame) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-- (BOOL)apollo_usesCustomOAuthSignIn {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyUseCustomOAuthSignIn];
-}
-
-- (NSString *)apollo_redirectURIDetailText {
-    if ([self apollo_usesCustomOAuthSignIn]) {
-        return @"Must match the redirect URI registered with your Reddit API app. Any URI scheme is supported, including http/https (required for \"Web app\" Reddit API clients).";
-    }
-
-    NSString *registered = [[self registeredURLSchemes] componentsJoinedByString:@", "];
-    if (registered.length == 0) registered = @"none";
-    return [NSString stringWithFormat:@"Must match the app whose API key you're using. URI scheme (part before ://) must be registered in Info.plist under CFBundleURLTypes. Registered: %@", registered];
-}
-
-- (void)apollo_applyRedirectURITextColorToCell:(UITableViewCell *)cell {
-    UITextField *textField = [self apollo_textFieldInCell:cell];
-    if (!textField) return;
-    textField.textColor = ([self apollo_usesCustomOAuthSignIn] || [self isRedirectURISchemeValid:textField.text]) ? [UIColor labelColor] : [UIColor systemRedColor];
-}
-
 - (UIImage *)decodeBase64ToImage:(NSString *)strEncodeData {
     NSData *data = [[NSData alloc]initWithBase64EncodedString:strEncodeData options:NSDataBase64DecodingIgnoreUnknownCharacters];
     return [UIImage imageWithData:data];
@@ -1387,6 +1333,15 @@ typedef NS_ENUM(NSInteger, Tag) {
                                 push:^UIViewController * {
             return [[ApolloInterfaceSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         }];
+    ApolloSettingsRow *duo =
+        [self hubDisclosureRowWithID:@"feat.duo" title:@"iPhone Duo" subtitle:nil
+                                push:^UIViewController * {
+            return [[ApolloDuoSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        }];
+    // The hardware, not the display in use: a cold launch on the closed
+    // screen still has the open display's settings to change. The Standard
+    // build has no Duo layout.
+    duo.visible = ^BOOL { return ApolloDeviceIsDuo() && IsLiquidGlass(); };
     ApolloSettingsRow *linkPreviews = [self buildLinkPreviewsRow];
     ApolloSettingsRow *polls = [self buildPollsRow];
     ApolloSettingsRow *apolloAI = [self buildApolloAIRow];
@@ -1397,13 +1352,16 @@ typedef NS_ENUM(NSInteger, Tag) {
     subreddits.iconSystemName   = @"person.3.fill";               subreddits.iconTileColor   = [UIColor systemRedColor];
     profileLayout.iconSystemName = @"person.crop.circle.fill";   profileLayout.iconTileColor = [UIColor systemTealColor];
     interface_.iconSystemName   = @"slider.horizontal.3";         interface_.iconTileColor   = [UIColor systemPurpleColor];
+    // iphone.duo arrived in iOS 27.2; 27.1 on the Duo gets the plain iPhone.
+    duo.iconSystemName          = [UIImage systemImageNamed:@"iphone.duo"] ? @"iphone.duo" : @"iphone";
+    if (@available(iOS 15.0, *)) duo.iconTileColor = [UIColor systemMintColor];
     linkPreviews.iconSystemName = @"link";                        linkPreviews.iconTileColor = [UIColor systemBlueColor];
     polls.iconSystemName        = @"chart.bar.fill";              polls.iconTileColor        = [UIColor systemYellowColor];
     apolloAI.iconSystemName     = @"sparkles";                    apolloAI.iconTileColor     = [UIColor systemIndigoColor];
 
     return [ApolloSettingsSection sectionWithTitle:@"Features"
                                             footer:@"Fine-tune posts, comments, media, subreddits, profile layout and the interface."
-                                              rows:@[ posts, comments, media, subreddits, profileLayout, interface_,
+                                              rows:@[ posts, comments, media, subreddits, profileLayout, interface_, duo,
                                                       linkPreviews, polls, apolloAI ]];
 }
 
@@ -1627,8 +1585,7 @@ typedef NS_ENUM(NSInteger, Tag) {
                                                                      placeholder:defaultRedirectURI
                                                                             text:sRedirectURI
                                                                              tag:TagRedirectURI
-                                                                          detail:[weakSelf apollo_redirectURIDetailText]];
-            [weakSelf apollo_applyRedirectURITextColorToCell:cell];
+                                                                          detail:@"Must match the redirect URI registered with your Reddit API app. Any URI scheme is supported, including http/https (required for \"Web app\" Reddit API clients)."];
             return cell ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         }
                                   onSelect:nil];
@@ -1720,18 +1677,6 @@ typedef NS_ENUM(NSInteger, Tag) {
 - (ApolloSettingsSection *)buildAPIKeysSignInSection {
     __weak typeof(self) weakSelf = self;
 
-    ApolloSettingsRow *universalOAuth =
-        [ApolloSettingsRow customRowWithID:@"api.universalOAuth"
-                                      cell:^UITableViewCell *(__unused UITableView *tableView, __unused ApolloSettingsRow *row) {
-            return [weakSelf switchCellWithIdentifier:@"Cell_API_CustomOAuth"
-                                                label:@"Universal OAuth Sign-In"
-                                               detail:@"Signs in with an in-app web view so any Redirect URI works, including http/https (\"Web app\" Reddit API clients). Turn off for Apollo's native sign-in."
-                                                   on:[weakSelf apollo_usesCustomOAuthSignIn]
-                                               action:@selector(customOAuthSignInSwitchToggled:)]
-                ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-        }
-                                  onSelect:nil];
-
     // reddit.com web sign-in, surfaced outside the Polls screen (issue #847):
     // the session powers polls, approximate vote breakdowns, and future
     // web-only features, so it belongs where accounts live. The Polls screen
@@ -1806,7 +1751,7 @@ typedef NS_ENUM(NSInteger, Tag) {
                                             footer:@"Choose how accounts sign in, or get help setting up your keys. "
                                                     "The reddit.com web sign-in unlocks features Reddit's API doesn't offer, "
                                                     "like polls and approximate vote breakdowns."
-                                              rows:@[ universalOAuth, webSignIn, troubleshooting, setupGuide ]];
+                                              rows:@[ webSignIn, troubleshooting, setupGuide ]];
 }
 
 #pragma mark - reddit.com web sign-in (issue #847)
@@ -3167,17 +3112,18 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
     });
 }
 
-// Duo-only row on the Subreddits screen (open display panel appearance).
-- (ApolloSettingsRow *)buildDuoPanelStyleRow {
+// Features → iPhone Duo: Duo settings that have no control of their own on
+// screen. Split View, the feed layout and the divider stay on the feed.
+- (ApolloSettingsSection *)buildDuoOpenSection {
     __weak typeof(self) weakSelf = self;
     ApolloSettingsRow *panelStyle =
-        [ApolloSettingsRow valueRowWithID:@"sub.panelStyle"
+        [ApolloSettingsRow valueRowWithID:@"duo.panelStyle"
                                    title:@"Subreddit Panel Style"
                                   detail:^NSString * {
             return sDuoSubredditPanelGlassEnabled ? @"Liquid Glass" : @"Standard";
         }
                                 onSelect:^{
-            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"sub.panelStyle"],
+            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"duo.panelStyle"],
                 @"Subreddit Panel Style", @[ @"Standard", @"Liquid Glass" ],
                 sDuoSubredditPanelGlassEnabled ? 1 : 0, ^(NSInteger picked) {
                     BOOL glassEnabled = picked == 1;
@@ -3185,13 +3131,14 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                     sDuoSubredditPanelGlassEnabled = glassEnabled;
                     [NSUserDefaults.standardUserDefaults setBool:glassEnabled
                         forKey:UDKeyDuoSubredditPanelGlassEnabled];
-                    [weakSelf reloadRowWithID:@"sub.panelStyle"];
+                    [weakSelf reloadRowWithID:@"duo.panelStyle"];
                     ApolloDuoSplitScheduleUpdate();
                 });
         }];
-    panelStyle.visible = ^BOOL { return ApolloDuoUsesAdaptiveBars(); };
 
-    return panelStyle;
+    return [ApolloSettingsSection sectionWithTitle:@"Open"
+                                            footer:@"The subreddit panel slides in beside the feed when the Duo is open."
+                                              rows:@[ panelStyle ]];
 }
 
 - (ApolloSettingsSection *)buildSubredditsMainSection {
@@ -3208,8 +3155,6 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                                 push:^UIViewController * {
             return ApolloSettingsRouteInstantiate(@"feed-shortcuts");
         }];
-
-    ApolloSettingsRow *panelStyle = [self buildDuoPanelStyleRow];
 
     // Pushes the dedicated Subreddit Sections screen: the FOLLOWING section
     // for followed users, drag-to-reorder for the special sections, and a
@@ -3249,7 +3194,7 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                                   }];
     return [ApolloSettingsSection sectionWithTitle:@"Subreddit List"
                                             footer:nil
-                                              rows:@[ feedShortcuts, subredditSections, panelStyle,
+                                              rows:@[ feedShortcuts, subredditSections,
                                                       perAccountFavorites, sortFavoritesAlphabetically, confirmFavoriteToggle ]];
 }
 
@@ -4851,7 +4796,6 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
         textField.text = [textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         sRedirectURI = textField.text;
         [[NSUserDefaults standardUserDefaults] setValue:sRedirectURI forKey:UDKeyRedirectURI];
-        textField.textColor = ([self apollo_usesCustomOAuthSignIn] || [self isRedirectURISchemeValid:textField.text]) ? [UIColor labelColor] : [UIColor systemRedColor];
     } else if (textField.tag == TagUserAgent) {
         textField.text = [textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         sUserAgent = textField.text;
@@ -5138,12 +5082,6 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
     valueLabel.text = [NSString stringWithFormat:@"%.2f", snapped];
     sAllPlusNSFWBoost = snapped;
     [[NSUserDefaults standardUserDefaults] setDouble:snapped forKey:UDKeyAllPlusNSFWBoost];
-}
-
-- (void)customOAuthSignInSwitchToggled:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:UDKeyUseCustomOAuthSignIn];
-    // The Redirect URI row's explainer text and validity color both depend on this.
-    [self reloadRowWithID:@"api.redirectURI"];
 }
 
 // Subreddit List Enhancements, Modern Subreddit Dividers and Hide Multireddit
@@ -6197,6 +6135,13 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
               [self buildInterfaceDisplayNavigationSection],
               [self buildInterfaceLiquidGlassSection],
               [self buildInterfaceMenusSection] ];
+}
+@end
+
+@implementation ApolloDuoSettingsViewController
+- (NSString *)apollo_screenTitle { return @"iPhone Duo"; }
+- (NSArray<ApolloSettingsSection *> *)buildForm {
+    return @[ [self buildDuoOpenSection] ];
 }
 @end
 
