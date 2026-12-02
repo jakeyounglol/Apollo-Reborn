@@ -46,15 +46,19 @@
 #import "settings/ApolloSettingsRouter.h"
 #import "ApolloToast.h"
 #import "ApolloWebJSON.h"
+#import "ApolloHouston.h"
 #import "ApolloWebJSONRoutes.h"
 #import "ApolloWebSessionStore.h"
 #import "ApolloReduceRateLimiting.h"
+#import "ApolloSuspensionBanner.h"
 #import "ApolloWebSessionLoginViewController.h"
 #import "ApolloMessageDraftStore.h"
 #import "ApolloAccountCredentials.h"
+#import "ApolloRedditTracking.h"
 #import "ApolloPerAccountFavorites.h"
 #import "ApolloFavoritesSorting.h"
 #import "ApolloSubredditInfoCache.h"
+#import "ApolloNativeSubredditIcons.h"
 #import "ApolloAICloudBridge.h"
 #import "crash/ApolloCrashManager.h"
 #import "crash/ApolloCrashContext.h"
@@ -3673,6 +3677,22 @@ NSString *ApolloRandomPickExcluding(BOOL nsfw, NSString *excluded) {
         return;
     }
 
+    // Reddit Tracking (ApolloRedditTracking.h): a Reddit request that carries an
+    // account's token must not also send, or store, the visitor cookies Reddit
+    // set on other requests, or the same cookie ends up on two accounts' calls.
+    // RedditKit's own requests already have cookie handling off, so this only
+    // changes the requests sent around it on a default session (nil = send as
+    // is). Upload tasks are left alone: swapping their request drops the body
+    // attached to the task (see the Imgur branch below).
+    if (![(id)self isKindOfClass:[NSURLSessionUploadTask class]]) {
+        NSURLRequest *cookieFreeRequest = ApolloRedditTrackingRequestWithoutSharedCookies(request);
+        if (cookieFreeRequest) {
+            [self setValue:cookieFreeRequest forKey:@"_originalRequest"];
+            [self setValue:cookieFreeRequest forKey:@"_currentRequest"];
+            request = cookieFreeRequest;
+        }
+    }
+
     // Redirect RapidAPI-proxied Imgur requests to direct Imgur API.
     // This handles upload tasks (where body data is attached to the task, not the request)
     // as well as any other Imgur requests not caught by NSURLSession data task hooks.
@@ -3714,6 +3734,18 @@ NSString *ApolloRandomPickExcluding(BOOL nsfw, NSString *excluded) {
         // (stamping the app UA here made Reddit render device=mobile, which
         // drops the server-side markup the scrapers parse) — leave them alone.
         if (ApolloWebJSONURLIsProbe(requestURL)) {
+            %orig;
+            return;
+        }
+
+        // Houston trial (ApolloHouston.h): an API-Key-Free account's
+        // /api/info lookup goes out unchanged, for ApolloHoustonProtocol,
+        // which answers it from the GraphQL API or sends it again through the
+        // rewrite below. nil when Houston isn't built in or doesn't take it.
+        NSURLRequest *houstonRequest = ApolloHoustonClaimRequest(request);
+        if (houstonRequest) {
+            [self setValue:houstonRequest forKey:@"_originalRequest"];
+            [self setValue:houstonRequest forKey:@"_currentRequest"];
             %orig;
             return;
         }
@@ -3769,6 +3801,13 @@ NSString *ApolloRandomPickExcluding(BOOL nsfw, NSString *excluded) {
 #if APOLLO_SIM_BUILD
         ApolloWebJSONSimBlockOAuthRead(mutableRequest);
 #endif
+
+        // Reddit Tracking again, on the request as it will be sent. The rule
+        // near the top of this hook only acts on a request that already
+        // carries a token, and the Recently Read reroute above adds one after
+        // it has looked. Does nothing when that rule already handled the
+        // request, or when Keep Reddit Cookies is on.
+        ApolloRedditTrackingWithholdSharedCookies(mutableRequest);
 
         [self setValue:mutableRequest forKey:@"_originalRequest"];
         [self setValue:mutableRequest forKey:@"_currentRequest"];
@@ -4115,7 +4154,15 @@ static BOOL ApolloDefaultsKeyChangesNativeFavorites(NSString *key) {
 %hook NSUserDefaults
 
 - (void)setObject:(id)value forKey:(NSString *)key {
-    %orig;
+    // Apollo's subreddit icon tracker saves only this launch's icons over the
+    // stored ones; keep the rest (see ApolloNativeSubredditIcons.h).
+    id saveValue = ApolloNativeSubredditIconValueForSave(self, value, key);
+    if (saveValue != value) {
+        ApolloLog(@"[SubredditIcons] tracker saved %lu icons; kept the saved ones it dropped (%lu in all)",
+                  (unsigned long)ApolloNativeSubredditIconNames(value).count,
+                  (unsigned long)ApolloNativeSubredditIconNames(saveValue).count);
+    }
+    %orig(saveValue, key);
     if (ApolloDefaultsKeyChangesActiveAccount(key)) {
         ApolloInvalidateActiveAccountUsernameCache();
     }
@@ -4194,9 +4241,9 @@ static BOOL ApolloDefaultsKeyChangesNativeFavorites(NSString *key) {
 
 // Reddit refusing the active API-Key-Free session (#1163, #1225): say so, rather
 // than leave a feed that won't load spinning with no explanation. Shown when the
-// limit starts (ApolloWebJSONSessionRateLimitedNotification) and again when the
-// app comes back while it still holds. At most once every 30s, so the launch-time
-// notice and the didBecomeActive right after it don't both show. Main thread.
+// limit starts (ApolloWebJSONSessionRateLimitedNotification) and once more on
+// coming back to the app after a while away while it still holds (see %ctor).
+// At most once every 30s. Main thread.
 static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     static NSTimeInterval sLastShownAt = 0;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
@@ -4236,6 +4283,8 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyAutomaticBackupIntervalDays: @3,
                                     UDKeyAutomaticBackupDestination: @0,
                                     UDKeyCrashCaptureEnabled: @YES,
+                                    UDKeySendRedditDeviceID: @NO,
+                                    UDKeyKeepRedditCookies: @NO,
                                     UDKeyTrendingSubredditsLimit: @"5",
                                     UDKeyRecentlyVisitedSubredditsLimit: @"5",
                                     UDKeySearchTabSectionOrder: @[@"trending", @"random", @"recent"],
@@ -4333,6 +4382,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyTabBarSwipeNavigation: @NO,
                                     UDKeyDuoUnfoldedFeedLayout: @0,
                                     UDKeyDuoSubredditPanelGlassEnabled: @NO,
+                                    UDKeyDuoFeedSidebarEnabled: @NO,
+                                    UDKeyDuoFeedSidebarStyle: @(ApolloDuoFeedSidebarStyleStandard),
+                                    UDKeyDuoFeedSidebarContent: @(ApolloDuoFeedSidebarContentFavorites),
                                     UDKeySubredditSwitcherSheetEnabled: @(ApolloDeviceIsDuo()),
                                     UDKeyIPadPaneLayout: @NO,
                                     UDKeyLiquidGlassEnabled: @YES,
@@ -4349,6 +4401,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyLiveCommentsFollow: @YES,
                                     UDKeyCommentNavigationMode: @0,
                                     UDKeyPerPostCommentSort: @NO,
+                                    UDKeyMarkStickiedPostsReadOnScroll: @NO,
                                     UDKeyEnableBulkTranslation: @NO,
                                     UDKeyAutoTranslateOnAppear: @YES,
                                     UDKeyTapToTranslate: @NO,
@@ -4394,8 +4447,10 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyImgurAlbumFallbackProxies: @YES,
                                     UDKeyAutomaticUpdateChecks: @YES,
                                     UDKeyWebJSONEnabled: @NO,
+                                    UDKeySuspensionBannerEnabled: @YES,
                                     UDKeyReduceRateLimiting: @NO,
                                     UDKeyKeylessRouteUpdates: @YES,
+                                    UDKeyHoustonEnabled: @NO,
                                     UDKeyReduceRateLimitingOffered: @NO,
                                     UDKeyAllPlusNSFWEnabled: @NO,
                                     UDKeyAllPlusNSFWBoost: @0.0,
@@ -4422,6 +4477,16 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sImageChestAPIToken = (NSString *)[[[NSUserDefaults standardUserDefaults] objectForKey:UDKeyImageChestAPIToken] ?: @"" copy];
     sRedirectURI = (NSString *)[[[NSUserDefaults standardUserDefaults] objectForKey:UDKeyRedirectURI] ?: @"" copy];
     sUserAgent = (NSString *)[[[NSUserDefaults standardUserDefaults] objectForKey:UDKeyUserAgent] ?: @"" copy];
+    // A Safari user agent picked under Reddit Tracking names the iOS version;
+    // this rewrites it when that has changed since (one defaults read when
+    // Safari isn't the choice).
+    ApolloRedditTrackingRefreshSafariUserAgent();
+    sSendRedditDeviceID = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeySendRedditDeviceID];
+    sKeepRedditCookies = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyKeepRedditCookies];
+    // Drops the Reddit cookies an earlier launch left in the app-wide jar,
+    // unless the setting keeps them or an account has a web sign-in stored.
+    // Off the main thread; see the header.
+    ApolloRedditTrackingForgetStoredCookies();
     sBlockAnnouncements = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyBlockAnnouncements];
     sShowDeletedComments = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyShowDeletedComments];
     sTapToRevealDeletedComments = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyTapToRevealDeletedComments];
@@ -4663,6 +4728,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sTabBarSwipeNavigation = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyTabBarSwipeNavigation];
     sDuoUnfoldedFeedLayout = [standardDefaults integerForKey:UDKeyDuoUnfoldedFeedLayout];
     sDuoSubredditPanelGlassEnabled = [standardDefaults boolForKey:UDKeyDuoSubredditPanelGlassEnabled];
+    sDuoFeedSidebarEnabled = [standardDefaults boolForKey:UDKeyDuoFeedSidebarEnabled];
+    sDuoFeedSidebarStyle = [standardDefaults integerForKey:UDKeyDuoFeedSidebarStyle];
+    sDuoFeedSidebarContent = [standardDefaults integerForKey:UDKeyDuoFeedSidebarContent];
     sSubredditSwitcherSheetEnabled = [standardDefaults boolForKey:UDKeySubredditSwitcherSheetEnabled];
     // Value 1 belonged to the removed side-by-side experiment. Keep Focused
     // feed at 2 so existing selections survive this menu cleanup.
@@ -4688,6 +4756,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sLiveCommentsFollow = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyLiveCommentsFollow];
     sCommentNavigationMode = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyCommentNavigationMode] == 1 ? 1 : 0;
     sPerPostCommentSort = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPerPostCommentSort];
+    sMarkStickiedPostsReadOnScroll = [standardDefaults boolForKey:UDKeyMarkStickiedPostsReadOnScroll];
     // Both sort memories on = stale state from an older build or a restored backup;
     // they are mutually exclusive (see ApolloPerPostCommentSort.xm) and per-post wins.
     if (sPerPostCommentSort &&
@@ -4811,8 +4880,10 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     // installed below — in the simulator the keychain is virtualized by those
     // hooks, so reading before they're in place returns nothing.
     sWebJSONEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyWebJSONEnabled];
+    sSuspensionBannerEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeySuspensionBannerEnabled];
     sReduceRateLimiting = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyReduceRateLimiting];
     sKeylessRouteUpdates = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyKeylessRouteUpdates];
+    sHoustonEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyHoustonEnabled];
     sPollsFeatureEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPollsEnabled];
     sPollOptionAlignment = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyPollOptionAlignment];
     if (sPollOptionAlignment != ApolloPollOptionAlignmentCenter && sPollOptionAlignment != ApolloPollOptionAlignmentLeft) {
@@ -4829,26 +4900,48 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
         [ApolloWebSessionLoginViewController presentExpiredSessionPromptForUsername:username];
     }];
     // ...and a rate-limited one (HTTP 429 on every request until Reddit's
-    // window resets) as a toast, the moment it starts and on each return to
-    // the app while it lasts. Only web-session accounts ever record a limit,
-    // so API-key accounts never see this.
+    // window resets) as a notice: once when it starts, and once more on coming
+    // back to the app after a minute or more in the background while it still
+    // lasts. Only web-session accounts ever record a limit, so API-key
+    // accounts never see this.
     [[NSNotificationCenter defaultCenter] addObserverForName:ApolloWebJSONSessionRateLimitedNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
         NSTimeInterval seconds = [note.userInfo[@"seconds"] doubleValue];
+        // A suspended account is limited because it's suspended (Reddit gives
+        // it a fraction of the usual budget), so its banner says that instead,
+        // ahead of the offer below, which is about a setting that can't help.
+        if (ApolloSuspensionBannerShowForRateLimit(NO)) return;
         // An account that signed in before the Reduce Rate Limiting offer
         // existed gets it here, once, in place of the toast.
         if (ApolloReduceRateLimitingOfferAtRateLimit(seconds)) return;
         ApolloShowRedditRateLimitToast(seconds);
     }];
+    // The reminder is for someone who left and came back, not for every time
+    // the app becomes active again: Control Center, the notification shade,
+    // the app switcher and a system prompt all do that without the app ever
+    // leaving the screen, and each one brought the same notice down again.
+    static NSTimeInterval sRateLimitNoticeBackgroundedAt = 0;
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(__unused NSNotification *note) {
+        sRateLimitNoticeBackgroundedAt = [[NSDate date] timeIntervalSince1970];
+    }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(__unused NSNotification *note) {
+        NSTimeInterval backgroundedAt = sRateLimitNoticeBackgroundedAt;
+        sRateLimitNoticeBackgroundedAt = 0;
+        // Wall-clock time: the app doesn't run while it's in the background.
+        if (backgroundedAt <= 0 || [[NSDate date] timeIntervalSince1970] - backgroundedAt < 60.0) return;
         NSTimeInterval wait = ApolloWebJSONOptionalReadBackoff(ApolloActiveWebSessionUsername());
-        if (wait > 0) ApolloShowRedditRateLimitToast(wait);
+        if (wait > 0 && !ApolloSuspensionBannerShowForRateLimit(YES)) ApolloShowRedditRateLimitToast(wait);
     }];
+    // Reddit's own red bar for a suspended account, which Apollo never showed.
+    ApolloSuspensionBannerInstall();
     // Picture-in-Picture hydration.
     sPiPEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPictureInPictureEnabled];
     sPiPActivationMode = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyPictureInPictureActivation];
