@@ -118,6 +118,15 @@ static NSString *const UDKeySortFavoritesAlphabetically = @"SortFavoritesAlphabe
 // Ask before adding or removing a favorite via the Subreddits-list star.
 // Opt-in; default OFF. See ApolloFavoriteConfirm.xm.
 static NSString *const UDKeyConfirmFavoriteToggle = @"ConfirmFavoriteToggle";
+// Keep hidden posts in single-subreddit feeds (adds show=all to their
+// listings). Default OFF. See ApolloShowHiddenPostsHooks.xm.
+static NSString *const UDKeyShowHiddenPostsInSubreddits = @"ShowHiddenPostsInSubreddits";
+// Keep a subreddit's ••• Show Hidden Posts choice after the app quits.
+// Default OFF: a choice lasts until the app quits.
+static NSString *const UDKeyShowHiddenPostsRememberPerSubreddit = @"ShowHiddenPostsRememberPerSubreddit";
+// Saved ••• choices: lowercased subreddit name -> @YES/@NO. Reset Subreddit
+// Choices removes them.
+static NSString *const UDKeyShowHiddenPostsSubredditChoices = @"ShowHiddenPostsSubredditChoices";
 // Per-account sorting preferences, keyed by the per-account favorites identity
 // (u:name / anonymous). Missing entries default OFF; shared preference is above.
 static NSString *const UDKeyFavoriteSortingByAccount = @"FavoriteSortingByAccount";
@@ -672,15 +681,22 @@ static NSString *const UDKeyNSFWBlurOverride = @"NSFWBlurOverride";
 // Post filters (Reborn) — device-wide content filters layered onto Apollo's
 // native Filters & Blocks screen. Independent of Apollo's account-synced filter
 // prefs (filteredSubreddits / blockedUsers) and of the Tag Filters feature above.
+// Read and written only through ApolloPostFilterStore, which keeps entries the
+// way the user typed them and hands the feed a lowercased copy to match against.
 // Per-subreddit rules: dictionary keyed by lowercased subreddit name. Each value
 // is a dictionary with optional keys:
-//   "keywords" -> NSArray<NSString *>  (lowercased; hide posts whose title/link contains any)
-//   "flairs"   -> NSArray<NSString *>  (lowercased; hide posts whose flair label equals any)
+//   "name"     -> NSString             (the subreddit as typed, when it has capitals)
+//   "keywords" -> NSArray<NSString *>  (hide posts whose title/link contains any)
+//   "flairs"   -> NSArray<NSString *>  (hide posts whose flair label equals any)
 static NSString *const UDKeyPostFilterSubreddits = @"PostFilterSubreddits";
-// Subreddit-name substrings: NSArray<NSString *> (lowercased). Hide any subreddit
-// whose name CONTAINS one of these substrings — both posts in feeds and the
-// subreddit's own search suggestions (e.g. "circlejerk" hides r/carscirclejerk).
+// Subreddit-name words: NSArray<NSString *>. Hide any subreddit whose name
+// CONTAINS one of these — both posts in feeds and the subreddit's own search
+// suggestions (e.g. "circlejerk" hides r/carscirclejerk).
 static NSString *const UDKeyPostFilterNameSubstrings = @"PostFilterNameSubstrings";
+// Filters & Blocks: show Apollo's own three lists (keywords, filtered
+// subreddits, blocked users) A-Z instead of in Apollo's order. Display only;
+// nothing is reordered in storage. Default YES. Our own lists are always A-Z.
+static NSString *const UDKeyFilterListsSortAlphabetically = @"FilterListsSortAlphabetically";
 
 // Web JSON spike (see ApolloWebJSON.m). Master switch for re-pointing
 // whitelisted listing reads at cookie-authenticated www.reddit.com JSON.

@@ -37,6 +37,7 @@
 #import "ApolloGoogleSearch.h"
 #import "ApolloKagiSearch.h"
 #import "ApolloGoogleSearchTab.h"
+#import "ApolloHouston.h"
 #import "ApolloLinkPreviewFetcher.h"
 #import "ApolloProfileEditorWebViewController.h"
 #import "ApolloTranslation.h"
@@ -58,6 +59,7 @@
 #import <mach-o/dyld.h>
 
 void ApolloSubredditIndexDebugDescribeTables(void); // ApolloSubredditIndexPolish.xm (sim-only)
+extern "C" void ApolloGatedSubredditSimSetNoSession(BOOL noSession); // ApolloListEmptyState.xm (sim-only)
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
@@ -2668,6 +2670,42 @@ static BOOL ApolloSimDebugHandleIntegratedMainCommand(NSString *contents) {
         BOOL on = [[contents substringFromIndex:11] hasPrefix:@"on"];
         if (!on) ApolloOAuthReadReset();
         ApolloWebJSONSimSetOAuthBlockedReads(on);
+        return YES;
+    }
+    // "gatedsession off|on": a gated subreddit's warning as an account with
+    // no web session stored gets it ("Open Reddit" in place of "Continue").
+    if ([contents hasPrefix:@"gatedsession "]) {
+        ApolloGatedSubredditSimSetNoSession([[contents substringFromIndex:13] hasPrefix:@"off"]);
+        return YES;
+    }
+    // "houston on|off" flips Use GraphQL without a trip through Settings (a
+    // thread loaded with it off has Reddit's own "load more" stubs, which
+    // Houston must leave alone once it's back on). "houston clear" empties
+    // Houston's store for the active account, as an app relaunch does: the
+    // "load more" keys of a thread on screen are gone, so its next "load
+    // more" is declined and has to take the usual route with its form intact.
+    // "houston decline <n>" has Houston decline the next n requests it takes
+    // (default 1), as when the GraphQL API can't answer them.
+    if ([contents hasPrefix:@"houston "]) {
+        NSString *payload = [[contents substringFromIndex:8]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if ([payload isEqualToString:@"clear"]) {
+            Class houston = objc_getClass("Houston");
+            NSString *account = [ApolloActiveWebSessionUsername() lowercaseString];
+            SEL clear = NSSelectorFromString(@"clearStoreForAccount:");
+            BOOL cleared = account.length && [houston respondsToSelector:clear];
+            if (cleared) ((void (*)(id, SEL, NSString *))objc_msgSend)(houston, clear, account);
+            ApolloLog(@"[SimDebugTap] houston clear -> %@", cleared ? @"store emptied for the active account" : @"nothing to clear");
+        } else if ([payload hasPrefix:@"decline"]) {
+            NSString *argument = [[payload substringFromIndex:7]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            NSInteger count = argument.length > 0 ? argument.integerValue : 1;
+            ApolloHoustonSimDeclineNext(count);
+            ApolloLog(@"[SimDebugTap] houston decline -> the next %ld request(s) Houston takes", (long)MAX(0, count));
+        } else {
+            ApolloHoustonSetEnabled([payload isEqualToString:@"on"]);
+            ApolloLog(@"[SimDebugTap] houston -> %@", ApolloHoustonStatusHeadline());
+        }
         return YES;
     }
     // "routehealth" logs the API-Key-Free route health; "routehealth reset" clears it.
