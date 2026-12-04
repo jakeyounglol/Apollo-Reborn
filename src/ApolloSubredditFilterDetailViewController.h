@@ -1,15 +1,17 @@
 // ApolloSubredditFilterDetailViewController
 //
-// One subreddit's post filters: the keywords and the post flairs to exclude in
-// it. Pushed from a row of the Subreddit-Specific Filters section on Apollo's
-// Filters & Blocks screen (ApolloFiltersBlocksInject.xm). Reads and writes
-// through ApolloPostFilterStore, whose change notification is what keeps the
-// Filters & Blocks screen in step.
+// Per-subreddit detail screen for the Reborn "Post Filters" feature, pushed when
+// the user taps a subreddit row in the SUBREDDIT-SPECIFIC FILTERS section injected
+// onto Apollo's native Filters & Blocks screen. Edits the keyword list and flair
+// list for one subreddit via ApolloPostFilterStore.
 
-#import "settings/ApolloSettingsForm.h"
+#import "settings/ApolloSettingsTableViewController.h"
 
-@interface ApolloSubredditFilterDetailViewController : ApolloSettingsFormViewController
+@interface ApolloSubredditFilterDetailViewController : ApolloSettingsTableViewController
 
 - (instancetype)initWithSubreddit:(NSString *)subreddit;
+
+// Invoked after any change so the presenting screen can refresh its summary rows.
+@property (nonatomic, copy) void (^onChange)(void);
 
 @end

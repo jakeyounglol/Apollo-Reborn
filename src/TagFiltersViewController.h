@@ -1,17 +1,14 @@
-// TagFiltersViewController
-//
-// The Tag Filters settings on a screen of their own: the master switch, the
-// global NSFW / Spoiler switches, and the subreddits with settings of their own.
-// Opened from the Apollo Reborn hub, a settings shortcut, settings search and the
-// `tag-filters` route. All state goes through ApolloTagFilterStore.
+#import "settings/ApolloSettingsTableViewController.h"
 
-#import "ApolloTagFilterStore.h"
-#import "settings/ApolloSettingsForm.h"
+// Posted whenever any tag-filter setting changes (enable/NSFW/spoiler or a
+// per-subreddit override). Defined in TagFiltersViewController.m.
+extern NSString *const ApolloTagFiltersChangedNotification;
 
-@interface TagFiltersViewController : ApolloSettingsFormViewController
+@interface TagFiltersViewController : ApolloSettingsTableViewController
 
-// YES shows only the per-subreddit list, titled "Customize by Subreddit". Used
-// by the Tag Filters section on Filters & Blocks, which carries the switches itself.
+// When YES the screen shows ONLY the Per-Subreddit Overrides section (titled
+// accordingly). Used by the Filters & Blocks injection, whose inline Tag
+// Filters section already carries the global switches.
 @property (nonatomic, assign) BOOL overridesOnly;
 
 @end
