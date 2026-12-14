@@ -16,10 +16,10 @@ Pre-built IPAs and AltStore Classic/SideStore/Feather sources are now available 
 
 ### Which build should I install?
 
-The download page offers **Standard / GLASS** builds (with Apollo's app extensions plus the Apollo-Reborn widgets) and **No Extensions** builds. They are the same app — the difference is how much it costs to sideload:
+The download page offers **Apollo Reborn** (with Apollo's app extensions plus the Apollo-Reborn widgets) and **Apollo Reborn No Extensions**. They are the same app and install on the same iOS versions. Liquid Glass only turns on with iOS 26 or later; on iOS 26 and 27 you can switch back to the classic look in **Settings → Apollo Reborn → Interface → Appearance**. The difference is how much it costs to sideload:
 
-- **Standard / GLASS** bundle ~6 app extensions, so a sideload registers about **7 App IDs** (one per extension plus the app). A **free Apple ID** can register only **10 App IDs per 7 days**, so a clean single install fits — but it's easy to exceed by installing under more than one bundle ID, reinstalling within the same week, or sideloading other extension-bearing apps. If an install fails with an App ID error, install a **No Extensions** build or wait for older App IDs to expire. A **paid** Apple Developer account has a much higher cap. ([AltStore explains the limit](https://faq.altstore.io/altstore-classic/app-ids).)
-- **No Extensions** strips all app extensions (including widgets), so it only needs **1 App ID** — the reliable choice on a free Apple ID that's running low.
+- **Apollo Reborn** bundles ~6 app extensions, so a sideload registers about **7 App IDs** (one per extension plus the app). A **free Apple ID** can register only **10 App IDs per 7 days**, so a clean single install fits — but it's easy to exceed by installing under more than one bundle ID, reinstalling within the same week, or sideloading other extension-bearing apps. If an install fails with an App ID error, install **Apollo Reborn No Extensions** or wait for older App IDs to expire. A **paid** Apple Developer account has a much higher cap. ([AltStore explains the limit](https://faq.altstore.io/altstore-classic/app-ids).)
+- **Apollo Reborn No Extensions** strips all app extensions (including widgets), so it only needs **1 App ID** — the reliable choice on a free Apple ID that's running low.
 
 > This is separate from whether an installed extension actually *launches* on iOS 26, which depends on your installer — see the caveat in [Opening links in Apollo](#opening-links-in-apollo).
 
@@ -365,6 +365,7 @@ Thank you to these wonderful people:
       <td align="center" valign="top" width="14.29%"><a href="https://github.com/d0lb33"><img src="https://avatars.githubusercontent.com/u/18106388?v=4&amp;s=100" width="100px;" height="100px;" style="object-fit: cover;" alt="d0lb33"/></a><br /><sub><b>d0lb33</b></sub><br /><a href="https://github.com/Apollo-Reborn/Apollo-Reborn/commits?author=d0lb33" title="Code">Code</a></td>
       <td align="center" valign="top" width="14.29%"><a href="https://github.com/nnastasi"><img src="https://avatars.githubusercontent.com/u/146885500?v=4&amp;s=100" width="100px;" height="100px;" style="object-fit: cover;" alt="nnastasi"/></a><br /><sub><b>nnastasi</b></sub><br /><a href="https://github.com/Apollo-Reborn/Apollo-Reborn/commits?author=nnastasi" title="Code">Code</a></td>
       <td align="center" valign="top" width="14.29%"><a href="https://github.com/Tokahiro"><img src="https://avatars.githubusercontent.com/u/17356938?v=4&amp;s=100" width="100px;" height="100px;" style="object-fit: cover;" alt="Tokahiro"/></a><br /><sub><b>Tokahiro</b></sub><br /><a href="https://github.com/Apollo-Reborn/Apollo-Reborn/commits?author=Tokahiro" title="Code">Code</a></td>
+      <td align="center" valign="top" width="14.29%"><a href="https://github.com/cachrisman"><img src="https://avatars.githubusercontent.com/u/6521666?v=4&amp;s=100" width="100px;" height="100px;" style="object-fit: cover;" alt="cachrisman"/></a><br /><sub><b>cachrisman</b></sub><br /><a href="https://github.com/Apollo-Reborn/Apollo-Reborn/commits?author=cachrisman" title="Code">Code</a></td>
     </tr>
   </tbody>
 </table>

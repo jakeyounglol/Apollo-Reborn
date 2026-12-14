@@ -13,6 +13,7 @@
 #import "ApolloToast.h"
 #import "ApolloClasses.h"
 #import "ApolloMediaAutoplay.h"
+#import "ApolloFeedMediaMenu.h"
 
 // This is our own carousel class. Its native-open helper also serves its
 // ordinary tap recognizer, including the correct index for pages beyond 3.
@@ -27,6 +28,9 @@
 @property (nonatomic, strong) id link;
 @property (nonatomic, copy) NSURL *albumURL;
 @property (nonatomic, copy) NSArray<ApolloSaveAllMediaItem *> *items;
+// What the media's own viewer already resolved, for when the link can't be
+// (a text post's pictures, a post mixing text and media).
+@property (nonatomic, copy) NSArray<ApolloSaveAllMediaItem *> *fallbackItems;
 @property (nonatomic, strong) UIImage *previewImage;
 @property (nonatomic, weak) UIViewController *presenter;
 @property (nonatomic, weak) UIView *sourceView;
@@ -96,9 +100,8 @@ static id ApolloFeedAlbumLinkForCell(id cell) {
     return ApolloObjectIvar(cell, "link");
 }
 
-static ApolloSaveAllMediaItem *ApolloFeedAlbumSingleItem(id link, id richMedia) {
-    // Media belongs to the crosspost's original post; retain the outer link in
-    // the menu context separately for the cell-reuse check at preview commit.
+// Media belongs to a crosspost's original post.
+static id ApolloFeedAlbumMediaLink(id link) {
     NSMutableArray *seen = [NSMutableArray array];
     for (NSUInteger depth = 0; link && depth < 8; depth++) {
         [seen addObject:link];
@@ -106,6 +109,13 @@ static ApolloSaveAllMediaItem *ApolloFeedAlbumSingleItem(id link, id richMedia) 
         if (!parent || [seen indexOfObjectIdenticalTo:parent] != NSNotFound) break;
         link = parent;
     }
+    return link;
+}
+
+static ApolloSaveAllMediaItem *ApolloFeedAlbumSingleItem(id link, id richMedia) {
+    // Keep the outer link in the menu context separately for the cell-reuse
+    // check at preview commit.
+    link = ApolloFeedAlbumMediaLink(link);
     NSURL *URL = ApolloSendObject(link, @selector(URL));
     if (![URL isKindOfClass:NSURL.class]) return nil;
     // Prefer the original animation over the still poster or MP4 rendition
@@ -157,12 +167,14 @@ static ApolloFeedAlbumMenuContext *ApolloFeedAlbumContext(UIContextMenuInteracti
         ![cell isKindOfClass:ApolloClassRichMediaHeaderCellNode]) return nil;
     id link = ApolloFeedAlbumLinkForCell(cell);
     BOOL collection = ApolloSaveAllMediaLinkHasCollection(link);
-    // Feed cells keep Apollo's own single-media menu (Open in Safari,
-    // Download Video...); only the comments header gets the media menu.
-    if (!collection && ![cell isKindOfClass:ApolloClassRichMediaHeaderCellNode]) return nil;
     id rich = ApolloObjectIvar(cell, "richMediaNode");
     ApolloSaveAllMediaItem *single = collection ? nil : ApolloFeedAlbumSingleItem(link, rich);
     if (!collection && !single) return nil;
+    // A feed card keeps Apollo's own menu for a still image, which has the
+    // same actions. A video or GIF gets this one (Copy, Save, Share) in place
+    // of Apollo's Copy Link, Share, Open in Safari and Download Video.
+    BOOL still = single && !single.isVideo && ![single.URL.pathExtension.lowercaseString isEqualToString:@"gif"];
+    if (still && ![cell isKindOfClass:ApolloClassRichMediaHeaderCellNode]) return nil;
     UIViewController *presenter = ApolloSendObject(cell, @selector(closestViewController));
     if (![presenter isKindOfClass:UIViewController.class] || !presenter.viewIfLoaded.window) return nil;
 
@@ -277,52 +289,94 @@ static void ApolloFeedAlbumResolve(ApolloFeedAlbumMenuContext *context, void (^c
     });
 }
 
-static void ApolloFeedAlbumImageData(ApolloFeedAlbumMenuContext *context, BOOL share) {
+// Reddit's copy of a post's GIF from another site, for when that site no
+// longer serves the original.
+static NSURL *ApolloFeedAlbumRedditGIFCopy(id link, NSURL *original) {
+    if (!link || [original.host.lowercaseString isEqualToString:@"i.redd.it"]) return nil;
+    id preview = ApolloSendObject(ApolloFeedAlbumMediaLink(link), @selector(previewMedia));
+    NSURL *URL = ApolloSendObject(ApolloSendObject(preview, @selector(sourceGIF)), @selector(URL));
+    if (![URL isKindOfClass:NSURL.class]) return nil;
+    URL = [NSURL URLWithString:[URL.absoluteString stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"]];
+    NSString *host = URL.host.lowercaseString;
+    BOOL reddit = [host isEqualToString:@"preview.redd.it"] || [host isEqualToString:@"external-preview.redd.it"] ||
+        [host isEqualToString:@"i.redd.it"];
+    return reddit && [URL.scheme.lowercaseString isEqualToString:@"https"] && ![URL isEqual:original] ? URL : nil;
+}
+
+// A site that no longer has a file answers with an error, a page in place
+// of it, or (Imgur) a redirect to its "removed" picture.
+static BOOL ApolloFeedAlbumServesImage(NSURLResponse *response, NSError *error) {
+    if (error || ![response isKindOfClass:NSHTTPURLResponse.class]) return NO;
+    NSInteger status = ((NSHTTPURLResponse *)response).statusCode;
+    if (status < 200 || status >= 300) return NO;
+    if ([response.URL.host.lowercaseString hasSuffix:@"imgur.com"] &&
+        [response.URL.lastPathComponent.lowercaseString hasPrefix:@"removed."]) return NO;
+    return ![response.MIMEType.lowercaseString hasPrefix:@"text/"];
+}
+
+// The first of `sources` that downloads as a whole image, on the main queue,
+// or nil data when none does. Fetches the file's bytes without decoding a
+// full-resolution bitmap: a display cache can hold only a thumbnail or a
+// GIF's first frame.
+static void ApolloFeedAlbumFetchImage(NSArray<NSURL *> *sources, void (^completion)(NSData *data, NSString *identifier)) {
+    if (!sources.count) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil); });
+        return;
+    }
+    NSURLRequest *request = [NSURLRequest requestWithURL:sources.firstObject
+        cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:60.0];
+    [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        CGImageSourceRef source = data.length && ApolloFeedAlbumServesImage(response, error)
+            ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
+        NSString *identifier = source ? (__bridge NSString *)CGImageSourceGetType(source) : nil;
+        BOOL complete = source && CGImageSourceGetCount(source) > 0 && CGImageSourceGetStatus(source) == kCGImageStatusComplete;
+        if (source) CFRelease(source);
+        if (!identifier || !complete) {
+            if (sources.count > 1) ApolloLog(@"[FeedAlbumMenu] original image unavailable; trying Reddit's copy");
+            ApolloFeedAlbumFetchImage([sources subarrayWithRange:NSMakeRange(1, sources.count - 1)], completion);
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(data, identifier); });
+    }] resume];
+}
+
+static void ApolloFeedAlbumImageData(ApolloFeedAlbumMenuContext *context, BOOL share, NSURL *fallback) {
     ApolloFeedAlbumResolve(context, ^(NSArray<ApolloSaveAllMediaItem *> *items) {
         if (context.index >= items.count || items[context.index].isVideo) {
             ApolloShowToastWithStyle(@"Unable to Load Image", @"Open this item in full screen and try again.", ApolloToastStyleError, nil);
             return;
         }
         ApolloShowToastWithStyle(@"Loading Image…", nil, ApolloToastStyleInfo, nil);
-        // Fetch original bytes without decoding a full-resolution bitmap. A
-        // display cache can contain only a thumbnail or the first GIF frame.
-        NSURLRequest *request = [NSURLRequest requestWithURL:items[context.index].URL
-            cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:60.0];
-        [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *downloadError) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-                CGImageSourceRef source = data.length ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
-                NSString *identifier = source ? (__bridge NSString *)CGImageSourceGetType(source) : nil;
-                BOOL completeImage = source && CGImageSourceGetCount(source) > 0 && CGImageSourceGetStatus(source) == kCGImageStatusComplete;
-                if (source) CFRelease(source);
-                if (downloadError || status < 200 || status >= 300 || !identifier || !completeImage) {
-                    ApolloShowToastWithStyle(@"Unable to Load Image", @"The original image could not be downloaded.", ApolloToastStyleError, nil);
-                    return;
-                }
-                if (!share) {
-                    [UIPasteboard.generalPasteboard setData:data forPasteboardType:identifier];
-                    ApolloShowToastWithStyle(@"Copied Image", nil, ApolloToastStyleSuccess, nil);
-                    return;
-                }
-                UIViewController *owner = context.presenter;
-                if (!owner.viewIfLoaded.window || owner.presentedViewController) return;
-                ApolloFeedAlbumShareFile *file = [ApolloFeedAlbumShareFile new];
-                file.directory = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[@"ApolloFeedImage-" stringByAppendingString:NSUUID.UUID.UUIDString]] isDirectory:YES];
-                NSString *extension = [UTType typeWithIdentifier:identifier].preferredFilenameExtension ?: @"image";
-                NSURL *url = [file.directory URLByAppendingPathComponent:[@"Apollo-Image" stringByAppendingPathExtension:extension]];
-                NSError *error = nil;
-                if (![NSFileManager.defaultManager createDirectoryAtURL:file.directory withIntermediateDirectories:YES attributes:nil error:&error] || ![data writeToURL:url options:NSDataWritingAtomic error:&error]) {
-                    ApolloShowToastWithStyle(@"Couldn't Share Image", @"Check available storage and try again.", ApolloToastStyleError, nil);
-                    return;
-                }
-                UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-                objc_setAssociatedObject(sheet, &kApolloFeedAlbumShareFile, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                UIView *anchor = context.sourceView.window ? context.sourceView : owner.view;
-                sheet.popoverPresentationController.sourceView = anchor;
-                sheet.popoverPresentationController.sourceRect = anchor.bounds;
-                [owner presentViewController:sheet animated:YES completion:nil];
-            });
-        }] resume];
+        NSURL *original = items[context.index].URL;
+        NSArray<NSURL *> *sources = fallback ? @[original, fallback] : @[original];
+        ApolloFeedAlbumFetchImage(sources, ^(NSData *data, NSString *identifier) {
+            if (!data) {
+                ApolloShowToastWithStyle(@"Unable to Load Image", @"The original image could not be downloaded.", ApolloToastStyleError, nil);
+                return;
+            }
+            if (!share) {
+                [UIPasteboard.generalPasteboard setData:data forPasteboardType:identifier];
+                ApolloShowToastWithStyle(@"Copied Image", nil, ApolloToastStyleSuccess, nil);
+                return;
+            }
+            UIViewController *owner = context.presenter;
+            if (!owner.viewIfLoaded.window || owner.presentedViewController) return;
+            ApolloFeedAlbumShareFile *file = [ApolloFeedAlbumShareFile new];
+            file.directory = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[@"ApolloFeedImage-" stringByAppendingString:NSUUID.UUID.UUIDString]] isDirectory:YES];
+            NSString *extension = [UTType typeWithIdentifier:identifier].preferredFilenameExtension ?: @"image";
+            NSURL *url = [file.directory URLByAppendingPathComponent:[@"Apollo-Image" stringByAppendingPathExtension:extension]];
+            NSError *error = nil;
+            if (![NSFileManager.defaultManager createDirectoryAtURL:file.directory withIntermediateDirectories:YES attributes:nil error:&error] || ![data writeToURL:url options:NSDataWritingAtomic error:&error]) {
+                ApolloShowToastWithStyle(@"Couldn't Share Image", @"Check available storage and try again.", ApolloToastStyleError, nil);
+                return;
+            }
+            UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+            objc_setAssociatedObject(sheet, &kApolloFeedAlbumShareFile, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UIView *anchor = context.sourceView.window ? context.sourceView : owner.view;
+            sheet.popoverPresentationController.sourceView = anchor;
+            sheet.popoverPresentationController.sourceRect = anchor.bounds;
+            [owner presentViewController:sheet animated:YES completion:nil];
+        });
     });
 }
 
@@ -342,6 +396,11 @@ static UIMenu *ApolloFeedAlbumMenu(ApolloFeedAlbumMenuContext *context) {
     if (!context.albumOverview && !context.items.count) {
         UIDeferredMenuElement *loading = [UIDeferredMenuElement elementWithProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
             ApolloSaveAllMediaResolveLink(context.link, ^(NSArray *items, NSError *error) {
+                if ((error || context.index >= items.count) && context.index < context.fallbackItems.count) {
+                    context.items = context.fallbackItems;
+                    completion(ApolloFeedAlbumMenu(context).children);
+                    return;
+                }
                 if (error || context.index >= items.count) {
                     UIAction *unavailable = [UIAction actionWithTitle:@"Unable to Load Media" image:nil identifier:nil handler:^(__unused UIAction *action) {}];
                     unavailable.attributes = UIMenuElementAttributesDisabled;
@@ -379,28 +438,89 @@ static UIMenu *ApolloFeedAlbumMenu(ApolloFeedAlbumMenuContext *context) {
     ApolloSaveAllMediaItem *item = context.index < context.items.count ? context.items[context.index] : nil;
     BOOL video = item.isVideo;
     BOOL gif = [item.URL.pathExtension.lowercaseString isEqualToString:@"gif"];
+    // A post's own video links to its page (v.redd.it/…), as Apollo's Copy
+    // Link does, not to the silent playback file. A gallery's videos have
+    // only their files.
+    NSURL *videoLink = item.URL;
+    if (video && !context.collection) {
+        NSURL *page = ApolloSendObject(ApolloFeedAlbumMediaLink(context.link), @selector(URL));
+        NSString *scheme = [page isKindOfClass:NSURL.class] ? page.scheme.lowercaseString : nil;
+        if ([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) videoLink = page;
+    }
+    NSURL *gifCopy = gif && !context.collection ? ApolloFeedAlbumRedditGIFCopy(context.link, item.URL) : nil;
     UIAction *copy = ApolloFeedAlbumAction(video ? @"Copy Link" : (gif ? @"Copy GIF" : @"Copy Image"), @"doc.on.doc", context, ^{
-        if (video) UIPasteboard.generalPasteboard.URL = item.URL;
-        else ApolloFeedAlbumImageData(weakContext, NO);
+        if (video) UIPasteboard.generalPasteboard.URL = videoLink;
+        else ApolloFeedAlbumImageData(weakContext, NO, gifCopy);
     });
     UIAction *save = ApolloFeedAlbumAction(video ? @"Save Video" : (gif ? @"Save GIF" : @"Save Image"), @"square.and.arrow.down", context, ^{
         ApolloFeedAlbumMenuContext *live = weakContext;
         ApolloFeedAlbumResolve(live, ^(NSArray *items) {
-            if (live.index < items.count) ApolloSaveAllMedia(@[items[live.index]], live.presenter);
-            else ApolloShowToastWithStyle(@"Unable to Load Image", @"Open the album again and try saving this image.", ApolloToastStyleError, nil);
+            if (live.index >= items.count) {
+                ApolloShowToastWithStyle(@"Unable to Load Image", @"Open the album again and try saving this image.", ApolloToastStyleError, nil);
+                return;
+            }
+            ApolloSaveAllMediaItem *original = items[live.index];
+            if (!gifCopy) {
+                ApolloSaveAllMedia(@[original], live.presenter);
+                return;
+            }
+            // Ask the GIF's site whether it still has it before saving. The
+            // closed menu's context may be gone by the answer.
+            __weak UIViewController *weakPresenter = live.presenter;
+            NSMutableURLRequest *check = [NSMutableURLRequest requestWithURL:original.URL
+                cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:15.0];
+            check.HTTPMethod = @"HEAD";
+            [[NSURLSession.sharedSession dataTaskWithRequest:check completionHandler:^(__unused NSData *data, NSURLResponse *response, NSError *error) {
+                NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+                // A site that refuses HEAD may still have the GIF, so keep the original.
+                BOOL served = status == 405 || status == 501 || ApolloFeedAlbumServesImage(response, error);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UIViewController *presenter = weakPresenter;
+                    if (!presenter.viewIfLoaded.window) return;
+                    if (!served) ApolloLog(@"[FeedAlbumMenu] original GIF unavailable; saving Reddit's copy");
+                    ApolloSaveAllMediaItem *target = served ? original : [[ApolloSaveAllMediaItem alloc] initWithURL:gifCopy isVideo:NO];
+                    ApolloSaveAllMedia(@[target], presenter);
+                });
+            }] resume];
         });
     });
     UIAction *share = ApolloFeedAlbumAction(@"Share", @"square.and.arrow.up", context, ^{
-        if (!video) { ApolloFeedAlbumImageData(weakContext, YES); return; }
+        if (!video) { ApolloFeedAlbumImageData(weakContext, YES, gifCopy); return; }
         ApolloFeedAlbumMenuContext *live = weakContext;
         if (!live.presenter.viewIfLoaded.window || live.presenter.presentedViewController) return;
-        UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[item.URL] applicationActivities:nil];
+        UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[videoLink] applicationActivities:nil];
         UIView *anchor = live.sourceView.window ? live.sourceView : live.presenter.view;
         sheet.popoverPresentationController.sourceView = anchor;
         sheet.popoverPresentationController.sourceRect = anchor.bounds;
         [live.presenter presentViewController:sheet animated:YES completion:nil];
     });
     return [UIMenu menuWithTitle:@"" children:context.collection ? @[copy, save, saveAll, share] : @[copy, save, share]];
+}
+
+id ApolloFeedMediaMenuSession(id link, NSUInteger index, BOOL album, UIViewController *presenter, UIView *sourceView,
+                              NSArray<ApolloSaveAllMediaItem *> *fallbackItems) {
+    ApolloFeedAlbumMenuContext *context = [ApolloFeedAlbumMenuContext new];
+    context.link = link;
+    context.index = index;
+    context.collection = album;
+    context.presenter = presenter;
+    context.sourceView = sourceView;
+    context.fallbackItems = fallbackItems;
+    if (!link) context.items = fallbackItems;
+    return context;
+}
+
+UIMenu *ApolloFeedMediaMenuForSession(id session) {
+    return [session isKindOfClass:ApolloFeedAlbumMenuContext.class] ? ApolloFeedAlbumMenu(session) : [UIMenu menuWithChildren:@[]];
+}
+
+void ApolloFeedMediaMenuSessionDidEnd(id session) {
+    if (![session isKindOfClass:ApolloFeedAlbumMenuContext.class]) return;
+    ApolloFeedAlbumMenuContext *context = session;
+    context.ended = YES;
+    dispatch_block_t pending = context.pendingAction;
+    context.pendingAction = nil;
+    if (pending) pending();
 }
 
 %hook _TtC6Apollo19PostCellActionTaker

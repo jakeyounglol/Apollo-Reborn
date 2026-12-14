@@ -2,6 +2,7 @@
 #import "ApolloDuoAccount.h"
 #import "ApolloDuoCompatibility.h"
 #import "ApolloDuoRail.h"
+#import "ApolloIPadTabBarBottom.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreImage/CoreImage.h>
@@ -31,10 +32,12 @@
 #import "ApolloIdentityHeaderLayout.h"
 #import "ipad/ApolloPaneLayout.h"
 #import "ipad/ApolloPaneChrome.h"
+#import "ipad/ApolloPaneSidebar.h"
 #import "ApolloSwiftRuntime.h"
 #import "ApolloClasses.h"
 #import "ApolloUserAvatars.h"
 #import "ApolloSpelling.h"
+#import "ApolloHolidayTabIcons.h"
 
 static NSString *const ApolloUserAvatarsToggleChangedNotification = @"ApolloUserAvatarsToggleChangedNotification";
 static NSString *const ApolloProfileLayoutStructureChangedMarker = @"ApolloProfileLayoutStructureChanged";
@@ -4738,10 +4741,15 @@ static SEL ApolloProfileTabAvatarActiveKey(void) {
     return @selector(apollo_profileTabAvatarIconActive);
 }
 
+// iPad Layout's UITabs leave viewControllers nil; its sidebar keeps the same pages.
+static NSArray<UIViewController *> *ApolloProfileTabPages(UITabBarController *tabBarController) {
+    return tabBarController.viewControllers ?: ApolloPaneSidebarRootControllers(tabBarController);
+}
+
 static UITabBarItem *ApolloProfileTabItemForController(UITabBarController *tabBarController) {
     if (!tabBarController) return nil;
 
-    NSArray<UIViewController *> *controllers = tabBarController.viewControllers;
+    NSArray<UIViewController *> *controllers = ApolloProfileTabPages(tabBarController);
     if (controllers.count <= ApolloProfileTabIndex) return nil;
 
     UIViewController *profileChild = controllers[ApolloProfileTabIndex];
@@ -4770,7 +4778,7 @@ static NSString *ApolloProfileTabUsernameForController(UITabBarController *tabBa
     NSString *currentUsername = ApolloCurrentLoggedInUsername();
     if (currentUsername.length > 0) return currentUsername;
 
-    NSArray<UIViewController *> *controllers = tabBarController.viewControllers;
+    NSArray<UIViewController *> *controllers = ApolloProfileTabPages(tabBarController);
     if (controllers.count <= ApolloProfileTabIndex) return nil;
 
     UIViewController *profileChild = controllers[ApolloProfileTabIndex];
@@ -4805,6 +4813,7 @@ static void ApolloProfileRestoreTabAvatarItem(UITabBarItem *item) {
     objc_setAssociatedObject(item, kApolloProfileTabOriginalSelectedImageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(item, kApolloProfileTabAppliedUsernameKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
     objc_setAssociatedObject(item, kApolloProfileTabAppliedImageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ApolloPaneSidebarTabImageDidChange(item);
     ApolloDuoRailRefreshGlyphs();
 }
 
@@ -4817,18 +4826,19 @@ static UIImage *ApolloProfileTabAvatarImage(UIImage *sourceImage) {
     return avatar;
 }
 
-// YES when this image view is currently displaying one of our rendered profile-tab
-// avatars (as image or highlightedImage). Used to clamp iOS 26's monochromatic tab
-// treatment so the avatar never renders as a grey silhouette.
-static BOOL ApolloProfileImageViewShowsTabAvatar(UIImageView *imageView) {
-    if (![imageView isKindOfClass:[UIImageView class]]) return NO;
-    if ([objc_getAssociatedObject(imageView.image, kApolloProfileTabAvatarImageMarkerKey) boolValue]) return YES;
-    if ([objc_getAssociatedObject(imageView.highlightedImage, kApolloProfileTabAvatarImageMarkerKey) boolValue]) return YES;
-    return NO;
+// YES for our rendered profile-tab avatar, or a Holiday Tab Icons icon: the
+// full-color tab icons the clamp below keeps in color.
+static BOOL ApolloProfileImageIsTabAvatar(UIImage *image) {
+    return [objc_getAssociatedObject(image, kApolloProfileTabAvatarImageMarkerKey) boolValue] ||
+           ApolloHolidayTabIconsImageIsOurs(image);
 }
 
-static BOOL ApolloProfileImageIsTabAvatar(UIImage *image) {
-    return [objc_getAssociatedObject(image, kApolloProfileTabAvatarImageMarkerKey) boolValue];
+// YES when this image view is currently displaying one of those icons (as image
+// or highlightedImage). Used to clamp iOS 26's monochromatic tab treatment so
+// they never render as a grey silhouette.
+static BOOL ApolloProfileImageViewShowsTabAvatar(UIImageView *imageView) {
+    if (![imageView isKindOfClass:[UIImageView class]]) return NO;
+    return ApolloProfileImageIsTabAvatar(imageView.image) || ApolloProfileImageIsTabAvatar(imageView.highlightedImage);
 }
 
 // Force iOS 26's monochromatic tab treatment off on an image view. Called both when
@@ -4851,9 +4861,18 @@ static UIImage *ApolloProfileTabOriginalRenderingImage(UIImage *image) {
     return image.renderingMode == UIImageRenderingModeAlwaysOriginal ? image : [image imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
 
+// The full-color icon the item's tab buttons keep: the profile avatar, or a
+// Holiday Tab Icons icon on Liquid Glass.
 static UIImage *ApolloProfileTabAppliedAvatarForItem(UITabBarItem *item) {
-    if (!item || ![objc_getAssociatedObject(item, ApolloProfileTabAvatarActiveKey()) boolValue]) return nil;
+    if (!item) return nil;
+    if (![objc_getAssociatedObject(item, ApolloProfileTabAvatarActiveKey()) boolValue]) {
+        return ApolloHolidayTabIconsGlassImageForItem(item);
+    }
     return ApolloProfileTabOriginalRenderingImage(objc_getAssociatedObject(item, kApolloProfileTabAppliedImageKey));
+}
+
+UIImage *ApolloProfileTabAvatarImageForItem(UITabBarItem *item) {
+    return ApolloProfileTabAppliedAvatarForItem(item);
 }
 
 static void ApolloProfileDisableSystemTemplateTreatment(UIImageView *imageView) {
@@ -4883,6 +4902,9 @@ static UITabBarItem *ApolloProfileTabItemForTabBarButton(id button) {
 }
 
 static UITabBarItem *ApolloProfileTabItemFromFloatingItem(id item) {
+    // iPad Layout's tabs stand in for Apollo's items.
+    UITabBarItem *source = ApolloPaneSidebarSourceItem(item);
+    if (source) return source;
     if ([item isKindOfClass:[UITabBarItem class]]) return item;
 
     NSArray<NSString *> *selectors = @[@"_linkedTabBarItem", @"tabBarItem"];
@@ -4908,11 +4930,11 @@ static UITabBarItem *ApolloProfileTabItemForIconImageView(UIImageView *imageView
         if ([cn containsString:@"TabButton"]) {
             // Primary (platter) button: matched against tabBar.items via _tabBarButton.
             UITabBarItem *item = ApolloProfileTabItemForTabBarButton(cur);
-            if (item) return item;
+            if (item) return ApolloPaneSidebarSourceItem(item) ?: item;
             // Secondary buttons (e.g. the selected-content overlay) aren't registered
             // as the item's _tabBarButton — fall back to the button's own item ivar.
             id maybe = ApolloObjectIvar(cur, "_item") ?: ApolloObjectIvar(cur, "item");
-            if ([maybe isKindOfClass:[UITabBarItem class]]) return (UITabBarItem *)maybe;
+            if ([maybe isKindOfClass:[UITabBarItem class]]) return ApolloPaneSidebarSourceItem(maybe) ?: (UITabBarItem *)maybe;
         } else if ([cn containsString:@"FloatingTabBarItemView"]) {
             if ([cur respondsToSelector:@selector(item)]) {
                 id floatingItem = ((id (*)(id, SEL))objc_msgSend)(cur, @selector(item));
@@ -4933,10 +4955,11 @@ static BOOL ApolloProfileImageViewIsProfileTabAvatarSlot(UIImageView *imageView)
     // feature only exists when this toggle is on (default off), and no image view
     // carries the avatar marker while it's off — so short-circuit before the
     // ~9-level class-name superview walk instead of running it per image set.
-    if (!sUseProfileAvatarTabIcon) return NO;
+    // Holiday Tab Icons only need the clamp on Liquid Glass.
+    if (!sUseProfileAvatarTabIcon && !(sHolidayTabIconsEnabled && IsLiquidGlass())) return NO;
     if (ApolloProfileImageViewShowsTabAvatar(imageView)) return YES;
     UITabBarItem *item = ApolloProfileTabItemForIconImageView(imageView);
-    return item && [objc_getAssociatedObject(item, ApolloProfileTabAvatarActiveKey()) boolValue];
+    return ApolloProfileTabAppliedAvatarForItem(item) != nil;
 }
 
 static void ApolloProfileSyncLegacyTabButtonAvatar(id button) {
@@ -4967,7 +4990,6 @@ static void ApolloProfileSyncFloatingTabItemViewAvatar(id itemView) {
     id floatingItem = ((id (*)(id, SEL))objc_msgSend)(itemView, @selector(item));
     UITabBarItem *item = ApolloProfileTabItemFromFloatingItem(floatingItem);
     UIImage *avatar = ApolloProfileTabAppliedAvatarForItem(item);
-    if (!avatar) return;
 
     UIImageView *imageView = nil;
     if ([itemView respondsToSelector:@selector(imageView)]) {
@@ -4977,7 +4999,15 @@ static void ApolloProfileSyncFloatingTabItemViewAvatar(id itemView) {
     if (!imageView) {
         imageView = (UIImageView *)ApolloObjectIvarValue(itemView, @"_imageView");
     }
-    if (![imageView isKindOfClass:[UIImageView class]]) return;
+    // A text-only tab may still own an image view it never shows.
+    BOOL showsImage = [imageView isKindOfClass:[UIImageView class]] && imageView.superview && !imageView.hidden;
+    // iPad's top tabs are text only; their layoutSubviews hook draws the
+    // avatar or icon over the name.
+    if (!showsImage) {
+        [(UIView *)itemView setNeedsLayout];
+        return;
+    }
+    if (!avatar) return;
 
     sApolloProfileTabSyncingView = YES;
     @try {
@@ -5005,6 +5035,7 @@ static void ApolloProfileSetTabAvatarImage(UITabBarItem *item, UIImage *sourceIm
     objc_setAssociatedObject(item, kApolloProfileTabAppliedImageKey, avatar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     item.image = avatar;
     item.selectedImage = avatar;
+    ApolloPaneSidebarTabImageDidChange(item);
     ApolloDuoRailRefreshGlyphs();
 }
 
@@ -5953,7 +5984,103 @@ static void ApolloProfileZeroNodeHeight(id node) {
 
 %end
 
+static UILabel *ApolloIPadTopTabLabel(UIView *itemView) {
+    for (UIView *view in itemView.subviews) {
+        if ([view isKindOfClass:UILabel.class]) return (UILabel *)view;
+    }
+    return nil;
+}
+
+// Icon-Only: every top tab takes the average name's width, so the icons sit
+// evenly and the bar is as wide as it is with names.
+static CGSize ApolloIPadTopTabEvenSize(UIView *itemView, CGSize fitted) {
+    if (fitted.width <= 0 || UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad) return fitted;
+    // An empty name (Hide Username) still gets the even width.
+    UILabel *label = ApolloIPadTopTabLabel(itemView);
+    if (!label) return fitted;
+    CGFloat even = ApolloIPadTabEvenTitleWidth(label.font);
+    if (even <= 0) return fitted;
+    CGFloat own = ceil([label.text sizeWithAttributes:@{NSFontAttributeName: label.font}].width);
+    fitted.width = MAX(fitted.width - own + even, fitted.height);
+    return fitted;
+}
+
+// iPad's bottom tabs show what its top tabs show: the tab's name, the avatar
+// in place of the username, or the icon alone with Icon-Only. Each is centered
+// in its tab; the other stays laid out but invisible. UIKit draws these buttons
+// wherever the tabs sit at the bottom: Bottom saved, a compact-width window with
+// Top saved, and iPad Layout's compact tabs. Its top tabs and sidebar don't use them.
+static void ApolloIPadBottomTabButtonLayout(UIView *button) {
+    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad || !IsLiquidGlass()) return;
+    UIImageView *imageView = nil;
+    UILabel *label = nil;
+    for (UIView *view in button.subviews) {
+        if (!imageView && [view isKindOfClass:UIImageView.class]) imageView = (UIImageView *)view;
+        else if (!label && [view isKindOfClass:UILabel.class]) label = (UILabel *)view;
+        // iOS 27 puts the name inside a title wrapper view.
+        else if (!label) {
+            for (UIView *inner in view.subviews) {
+                if ([inner isKindOfClass:UILabel.class]) { label = (UILabel *)inner; break; }
+            }
+        }
+    }
+    if (!imageView || !label) return;
+    BOOL avatar = ApolloProfileTabAppliedAvatarForItem(ApolloProfileTabItemForIconImageView(imageView)) != nil;
+    BOOL showsImage = avatar || sHideTabBarTitles;
+    imageView.alpha = showsImage ? 1.0 : 0.0;
+    label.alpha = showsImage ? 0.0 : 1.0;
+    if (!showsImage) {
+        // The top tabs' name font, in place of the bottom bar's caption.
+        UIFont *font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        if (![label.font isEqual:font]) label.font = font;
+        CGSize fitted = [label sizeThatFits:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)];
+        label.bounds = CGRectMake(0, 0, MIN(ceil(fitted.width), CGRectGetWidth(button.bounds) - 8.0), ceil(fitted.height));
+    }
+    UIView *shown = showsImage ? (UIView *)imageView : label;
+    shown.center = [button convertPoint:CGPointMake(CGRectGetMidX(button.bounds), CGRectGetMidY(button.bounds)) toView:shown.superview];
+}
+
+%hook _UITabButton
+
+- (void)layoutSubviews {
+    %orig;
+    ApolloIPadBottomTabButtonLayout((UIView *)self);
+}
+
+%end
+
 %hook _UIFloatingTabBarItemView
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    return ApolloIPadTopTabEvenSize((UIView *)self, %orig(size));
+}
+
+- (CGSize)intrinsicContentSize {
+    return ApolloIPadTopTabEvenSize((UIView *)self, %orig);
+}
+
+// iPad's top tabs are text only. With Profile Picture Tab Icon or Icon-Only Tab
+// Bar the avatar or icon takes the name's place; the name stays laid out but
+// invisible, so the tab keeps the width it has with words.
+- (void)layoutSubviews {
+    %orig;
+    UIView *itemView = (UIView *)self;
+    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad) return;
+    UILabel *label = ApolloIPadTopTabLabel(itemView);
+    UIImage *glyph = nil;
+    BOOL isAvatar = NO;
+    if (label && [itemView respondsToSelector:@selector(item)]) {
+        id floatingItem = ((id (*)(id, SEL))objc_msgSend)(itemView, @selector(item));
+        glyph = ApolloIPadTabGlyph(ApolloProfileTabItemFromFloatingItem(floatingItem), &isAvatar);
+    }
+    UIImageView *glyphView = ApolloIPadTabGlyphView(itemView, glyph, isAvatar);
+    label.alpha = glyph ? 0.0 : 1.0;
+    if (!glyphView) return;
+    glyphView.tintColor = label.textColor;
+    CGSize size = ApolloIPadTabGlyphSize(glyphView);
+    glyphView.frame = CGRectMake(CGRectGetMidX(label.frame) - size.width / 2.0,
+                                 CGRectGetMidY(label.frame) - size.height / 2.0, size.width, size.height);
+}
 
 - (void)reloadItemView {
     %orig;
@@ -5966,6 +6093,17 @@ static void ApolloProfileZeroNodeHeight(id node) {
 }
 
 - (void)_updateFontAndColors {
+    // iPad's top tabs take the theme accent for the selected tab, as the
+    // bottom tabs do; UIKit's floating bar would otherwise use system blue.
+    UIView *itemView = (UIView *)self;
+    UIColor *accent = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? ApolloThemeAccentColor() : nil;
+    if (accent) {
+        UITraitCollection *traits = itemView.traitCollection;
+        UIColor *current = [itemView.tintColor resolvedColorWithTraitCollection:traits];
+        if (!CGColorEqualToColor(current.CGColor, [accent resolvedColorWithTraitCollection:traits].CGColor)) {
+            itemView.tintColor = accent;
+        }
+    }
     %orig;
     ApolloProfileSyncFloatingTabItemViewAvatar(self);
 }

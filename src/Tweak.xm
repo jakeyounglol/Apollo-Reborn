@@ -2100,11 +2100,33 @@ static ASWebAuthenticationSession *sReopenedRedditWebAuthSession = nil;
 static __weak SFSafariViewController *sRelayedSafariSignInPage = nil;
 static NSString *sRelayedSafariSignInRedirectURI = nil;
 
-// Apollo's own presentationContextProvider is set before start is called and
-// returns the correct window.
+// Whether a sign-in sheet or alert can be presented from `window`: it needs a
+// root view controller to present from, and the window has to be on screen.
+static BOOL ApolloWebAuthWindowCanPresent(UIWindow *window) {
+    return window != nil && !window.hidden && window.rootViewController != nil;
+}
+
+// The window the tweak's own sign-in UI is presented from. Apollo's
+// presentationContextProvider is set before start is called and is asked first.
+// It answers with a brand-new UIWindow (hidden, no root view controller) when
+// the screen that started the sign-in is not on a window, which is what
+// ApolloStartAPIKeySignIn produces when the Setup Assistant drives the Profile
+// tab. Presenting from that window's nil root is a silent no-op: no sheet, no
+// error. So an anchor that cannot present is replaced by the key window, then
+// by any window that can.
 static UIWindow *ApolloWebAuthPresentationWindow(ASWebAuthenticationSession *session) {
-    UIWindow *window = [[session presentationContextProvider] presentationAnchorForWebAuthenticationSession:session];
-    return window ?: (ApolloKeyWindow() ?: ApolloAllWindows().firstObject);
+    UIWindow *anchor = [[session presentationContextProvider] presentationAnchorForWebAuthenticationSession:session];
+    if (ApolloWebAuthWindowCanPresent(anchor)) return anchor;
+
+    ApolloLog(@"[WebAuth] provider anchor cannot present (hidden=%d root=%@); looking for a visible window",
+              anchor ? anchor.hidden : -1, anchor.rootViewController);
+    UIWindow *key = ApolloKeyWindow();
+    if (ApolloWebAuthWindowCanPresent(key)) return key;
+    for (UIWindow *candidate in ApolloAllWindows()) {
+        if (ApolloWebAuthWindowCanPresent(candidate)) return candidate;
+    }
+    ApolloLog(@"[WebAuth] no window can present the sign-in UI");
+    return nil;
 }
 
 // The redirect URI the WKWebView sheet intercepts. Prefer the full redirect_uri
@@ -4282,6 +4304,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     NSDictionary *defaultValues = @{UDKeyBlockAnnouncements: @YES,
                                     UDKeyEnableFLEX: @NO,
                                     UDKeyAutomaticBackupsEnabled: @NO,
+                                    UDKeyHolidaySnowfallEnabled: @NO,
+                                    UDKeyHolidaySnowCapEnabled: @NO,
+                                    UDKeyHolidayTabIconsEnabled: @NO,
                                     UDKeyAutomaticBackupIntervalDays: @3,
                                     UDKeyAutomaticBackupDestination: @0,
                                     UDKeyCrashCaptureEnabled: @YES,
@@ -4387,6 +4412,8 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyDuoFeedSidebarEnabled: @NO,
                                     UDKeyDuoFeedSidebarStyle: @(ApolloDuoFeedSidebarStyleStandard),
                                     UDKeyDuoFeedSidebarContent: @(ApolloDuoFeedSidebarContentFavorites),
+                                    UDKeyDuoLandscapeLayout: @0,
+                                    UDKeyDuoPostLinksLoadAutomatically: @YES,
                                     UDKeySubredditSwitcherSheetEnabled: @(ApolloDeviceIsDuo()),
                                     UDKeyIPadPaneLayout: @NO,
                                     UDKeyLiquidGlassEnabled: @YES,
@@ -4465,6 +4492,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     NSUserDefaults *standardDefaults = [NSUserDefaults standardUserDefaults];
     [standardDefaults registerDefaults:defaultValues];
     sAutomaticBackupsEnabled = [standardDefaults boolForKey:UDKeyAutomaticBackupsEnabled];
+    sHolidaySnowfallEnabled = [standardDefaults boolForKey:UDKeyHolidaySnowfallEnabled];
+    sHolidaySnowCapEnabled = [standardDefaults boolForKey:UDKeyHolidaySnowCapEnabled];
+    sHolidayTabIconsEnabled = [standardDefaults boolForKey:UDKeyHolidayTabIconsEnabled];
     sAutomaticBackupIntervalDays = [standardDefaults integerForKey:UDKeyAutomaticBackupIntervalDays];
     if (![@[@1, @3, @7] containsObject:@(sAutomaticBackupIntervalDays)]) {
         sAutomaticBackupIntervalDays = 3;
@@ -4720,6 +4750,13 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
         storedTabBarHideStyle > ApolloTabBarHideStyleMinimize) {
         storedTabBarHideStyle = ApolloTabBarHideStyleLeft;
     }
+    // Liquid Glass iPad has no Left or Right (see ApolloTabBarHideStyle.xm); a
+    // backup from an iPhone can still carry one, so it minimizes there instead.
+    // Standard keeps its stored style, since it offers no Hide Style.
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad && IsLiquidGlass() &&
+        storedTabBarHideStyle < ApolloTabBarHideStyleFade) {
+        storedTabBarHideStyle = ApolloTabBarHideStyleMinimize;
+    }
     sTabBarHideStyle = (ApolloTabBarHideStyle)storedTabBarHideStyle;
     sKeepSearchBarInPlace = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyKeepSearchBarInPlace];
     sIPadTabBarBottom = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyIPadTabBarBottom];
@@ -4734,6 +4771,8 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sDuoFeedSidebarEnabled = [standardDefaults boolForKey:UDKeyDuoFeedSidebarEnabled];
     sDuoFeedSidebarStyle = [standardDefaults integerForKey:UDKeyDuoFeedSidebarStyle];
     sDuoFeedSidebarContent = [standardDefaults integerForKey:UDKeyDuoFeedSidebarContent];
+    sDuoLandscapeLayout = [standardDefaults integerForKey:UDKeyDuoLandscapeLayout] == 1 ? 1 : 0;
+    sDuoPostLinksLoadAutomatically = [standardDefaults boolForKey:UDKeyDuoPostLinksLoadAutomatically];
     sSubredditSwitcherSheetEnabled = [standardDefaults boolForKey:UDKeySubredditSwitcherSheetEnabled];
     // Value 1 belonged to the removed side-by-side experiment. Keep Focused
     // feed at 2 so existing selections survive this menu cleanup.
@@ -4792,7 +4831,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sSubredditFeedIconStyle = [standardDefaults integerForKey:UDKeySubredditFeedIconStyle];
     sSubredditFeedLayout = [standardDefaults integerForKey:UDKeySubredditFeedLayout];
     if (sSubredditFeedIconStyle < ApolloSubredditFeedIconStyleClassic ||
-        sSubredditFeedIconStyle > ApolloSubredditFeedIconStyleMonochrome) {
+        sSubredditFeedIconStyle > ApolloSubredditFeedIconStyleHoliday) {
         sSubredditFeedIconStyle = ApolloSubredditFeedIconStyleClassic;
         [standardDefaults setInteger:sSubredditFeedIconStyle forKey:UDKeySubredditFeedIconStyle];
     }
